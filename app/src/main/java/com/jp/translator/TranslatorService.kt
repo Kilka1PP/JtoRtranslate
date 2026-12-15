@@ -45,6 +45,7 @@ class TranslatorService : Service() {
 
     private var currentWidth = 0
     private var currentHeight = 0
+    private var activeBlocks: List<TranslatedBlock> = emptyList()
 
     private val recognizer = TextRecognition.getClient(JapaneseTextRecognizerOptions.Builder().build())
     private val translator = Translation.getClient(
@@ -109,6 +110,7 @@ class TranslatorService : Service() {
     private fun setupOverlay() {
         overlayView = TranslationOverlayView(this) { newW, newH ->
             if (mediaProjection != null && (newW != currentWidth || newH != currentHeight)) {
+                activeBlocks = emptyList()
                 overlayView.updateBlocks(emptyList())
                 setupOrResizeVirtualDisplay(newW, newH)
             }
@@ -163,7 +165,7 @@ class TranslatorService : Service() {
             val image = reader.acquireLatestImage() ?: return@setOnImageAvailableListener
             val now = System.currentTimeMillis()
 
-            if (isProcessing || now - lastProcessTime < 900) {
+            if (isProcessing || now - lastProcessTime < 800) {
                 image.close()
                 return@setOnImageAvailableListener
             }
@@ -191,7 +193,6 @@ class TranslatorService : Service() {
                 newReader.surface, null, null
             )
         } else {
-            // Меняем размер без пересоздания VirtualDisplay (требование Android 14+)
             virtualDisplay?.resize(width, height, density)
             virtualDisplay?.surface = newReader.surface
         }
@@ -200,12 +201,13 @@ class TranslatorService : Service() {
         oldReader?.close()
     }
 
-    private fun extractColors(bitmap: Bitmap, rect: Rect): Pair<Int, Int> {
+    private fun sampleBorderColor(bitmap: Bitmap, rect: Rect): Int {
         val maxX = bitmap.width - 1
         val maxY = bitmap.height - 1
-        if (maxX <= 0 || maxY <= 0) return Color.argb(235, 20, 20, 20) to Color.WHITE
+        if (maxX <= 0 || maxY <= 0) return Color.rgb(20, 20, 20)
 
-        val margin = 5
+        // Берём пиксели чуть дальше нашей плашки, чтобы не захватывать её саму
+        val margin = 12
         val bgSamples = mutableListOf<Int>()
         val steps = 6
         for (i in 0..steps) {
@@ -222,7 +224,25 @@ class TranslatorService : Service() {
         val bgR = bgSamples.sumOf { Color.red(it) } / bgSamples.size
         val bgG = bgSamples.sumOf { Color.green(it) } / bgSamples.size
         val bgB = bgSamples.sumOf { Color.blue(it) } / bgSamples.size
-        val bgColor = Color.argb(242, bgR, bgG, bgB)
+        return Color.rgb(bgR, bgG, bgB)
+    }
+
+    private fun isSameColor(c1: Int, c2: Int): Boolean {
+        val diff = abs(Color.red(c1) - Color.red(c2)) +
+                abs(Color.green(c1) - Color.green(c2)) +
+                abs(Color.blue(c1) - Color.blue(c2))
+        return diff < 45
+    }
+
+    private fun extractColors(bitmap: Bitmap, rect: Rect): Pair<Int, Int> {
+        val maxX = bitmap.width - 1
+        val maxY = bitmap.height - 1
+        if (maxX <= 0 || maxY <= 0) return Color.rgb(20, 20, 20) to Color.WHITE
+
+        val bgColor = sampleBorderColor(bitmap, rect)
+        val bgR = Color.red(bgColor)
+        val bgG = Color.green(bgColor)
+        val bgB = Color.blue(bgColor)
 
         val interior = mutableListOf<Pair<Int, Int>>()
         val grid = 6
@@ -266,8 +286,18 @@ class TranslatorService : Service() {
                 val jpBlocks = visionText.textBlocks.filter {
                     it.boundingBox != null && isMostlyJapanese(it.text)
                 }
+
+                // Сохраняем старые плашки, если фон вокруг них не изменился (анти-мигание)
+                val keptOldBlocks = activeBlocks.filter { old ->
+                    val overlappedByNew = jpBlocks.any { Rect.intersects(old.rect, it.boundingBox!!) }
+                    if (overlappedByNew) return@filter false
+                    val currentBg = sampleBorderColor(bitmap, old.rect)
+                    isSameColor(currentBg, old.bgColor)
+                }
+
                 if (jpBlocks.isEmpty()) {
-                    overlayView.updateBlocks(emptyList())
+                    activeBlocks = keptOldBlocks
+                    overlayView.updateBlocks(activeBlocks)
                     isProcessing = false
                     bitmap.recycle()
                     return@addOnSuccessListener
@@ -281,12 +311,12 @@ class TranslatorService : Service() {
                         .average()
                         .takeIf { !it.isNaN() }
                         ?.toFloat() ?: box.height().toFloat()
-                    val textSize = (avgLineHeight * 0.72f).coerceIn(22f, 58f)
+                    val textSize = (avgLineHeight * 1.0f).coerceIn(30f, 80f)
                     Triple(block.text, box, Triple(bgColor, textColor, textSize))
                 }
                 bitmap.recycle()
 
-                val translatedResults = mutableListOf<TranslatedBlock>()
+                val translatedResults = keptOldBlocks.toMutableList()
                 var completed = 0
 
                 for ((origText, box, style) in prepared) {
@@ -296,7 +326,8 @@ class TranslatorService : Service() {
                         translatedResults.add(TranslatedBlock(box, cached, bgColor, textColor, textSize))
                         completed++
                         if (completed == prepared.size) {
-                            overlayView.updateBlocks(translatedResults)
+                            activeBlocks = translatedResults
+                            overlayView.updateBlocks(activeBlocks)
                             isProcessing = false
                         }
                     } else {
@@ -308,7 +339,8 @@ class TranslatorService : Service() {
                             .addOnCompleteListener {
                                 completed++
                                 if (completed == prepared.size) {
-                                    overlayView.updateBlocks(translatedResults)
+                                    activeBlocks = translatedResults
+                                    overlayView.updateBlocks(activeBlocks)
                                     isProcessing = false
                                 }
                             }
@@ -382,12 +414,12 @@ class TranslationOverlayView(
                 .setLineSpacing(0f, 1.05f)
                 .build()
 
-            val bgRight = (left + maxOf(boxWidth, rect.width()) + 12).toFloat()
-            val bgBottom = (top + maxOf(staticLayout.height, rect.height()) + 12).toFloat()
+            val bgRight = (left + maxOf(boxWidth, rect.width()) + 10).toFloat()
+            val bgBottom = (top + maxOf(staticLayout.height, rect.height()) + 10).toFloat()
 
             canvas.drawRoundRect(
-                (left - 6).toFloat(),
-                (top - 6).toFloat(),
+                (left - 8).toFloat(),
+                (top - 8).toFloat(),
                 bgRight,
                 bgBottom,
                 10f,
