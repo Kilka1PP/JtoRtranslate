@@ -11,6 +11,9 @@ import android.media.ImageReader
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
 import android.os.*
+import android.text.Layout
+import android.text.StaticLayout
+import android.text.TextPaint
 import android.view.View
 import android.view.WindowManager
 import com.google.mlkit.nl.translate.TranslateLanguage
@@ -19,6 +22,7 @@ import com.google.mlkit.nl.translate.TranslatorOptions
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.japanese.JapaneseTextRecognizerOptions
+import java.util.concurrent.ConcurrentHashMap
 
 class TranslatorService : Service() {
 
@@ -37,6 +41,7 @@ class TranslatorService : Service() {
     )
 
     private val japaneseRegex = Regex("[\\u3040-\\u309F\\u30A0-\\u30FF\\u4E00-\\u9FAF]")
+    private val translationCache = ConcurrentHashMap<String, String>()
     private var lastProcessTime = 0L
     private var isProcessing = false
 
@@ -86,10 +91,22 @@ class TranslatorService : Service() {
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                     WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
-                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
             PixelFormat.TRANSLUCENT
         )
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            params.layoutInDisplayCutoutMode =
+                WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+        }
         windowManager.addView(overlayView, params)
+    }
+
+    private fun isMostlyJapanese(text: String): Boolean {
+        val clean = text.filter { !it.isWhitespace() }
+        if (clean.isEmpty()) return false
+        val jpCount = japaneseRegex.findAll(clean).count()
+        return jpCount >= 2 && (jpCount.toFloat() / clean.length) >= 0.35f
     }
 
     private fun startScreenCapture() {
@@ -99,7 +116,6 @@ class TranslatorService : Service() {
         val density = metrics.densityDpi
         val mainHandler = Handler(Looper.getMainLooper())
 
-        // Обязательно для Android 14+ перед вызовом createVirtualDisplay
         mediaProjection?.registerCallback(object : MediaProjection.Callback() {
             override fun onStop() {
                 super.onStop()
@@ -118,7 +134,7 @@ class TranslatorService : Service() {
             val image = reader.acquireLatestImage() ?: return@setOnImageAvailableListener
             val now = System.currentTimeMillis()
 
-            if (isProcessing || now - lastProcessTime < 800) {
+            if (isProcessing || now - lastProcessTime < 900) {
                 image.close()
                 return@setOnImageAvailableListener
             }
@@ -144,7 +160,7 @@ class TranslatorService : Service() {
         val inputImage = InputImage.fromBitmap(bitmap, 0)
         recognizer.process(inputImage)
             .addOnSuccessListener { visionText ->
-                val jpBlocks = visionText.textBlocks.filter { japaneseRegex.containsMatchIn(it.text) }
+                val jpBlocks = visionText.textBlocks.filter { isMostlyJapanese(it.text) }
                 if (jpBlocks.isEmpty()) {
                     overlayView.updateBlocks(emptyList())
                     isProcessing = false
@@ -156,19 +172,36 @@ class TranslatorService : Service() {
                 var completed = 0
 
                 for (block in jpBlocks) {
-                    val box = block.boundingBox ?: continue
-                    translator.translate(block.text)
-                        .addOnSuccessListener { ruText ->
-                            translatedResults.add(box to ruText)
+                    val box = block.boundingBox
+                    if (box == null) {
+                        completed++
+                        continue
+                    }
+
+                    val cached = translationCache[block.text]
+                    if (cached != null) {
+                        translatedResults.add(box to cached)
+                        completed++
+                        if (completed == jpBlocks.size) {
+                            overlayView.updateBlocks(translatedResults)
+                            isProcessing = false
+                            bitmap.recycle()
                         }
-                        .addOnCompleteListener {
-                            completed++
-                            if (completed == jpBlocks.size) {
-                                overlayView.updateBlocks(translatedResults)
-                                isProcessing = false
-                                bitmap.recycle()
+                    } else {
+                        translator.translate(block.text)
+                            .addOnSuccessListener { ruText ->
+                                translationCache[block.text] = ruText
+                                translatedResults.add(box to ruText)
                             }
-                        }
+                            .addOnCompleteListener {
+                                completed++
+                                if (completed == jpBlocks.size) {
+                                    overlayView.updateBlocks(translatedResults)
+                                    isProcessing = false
+                                    bitmap.recycle()
+                                }
+                            }
+                    }
                 }
             }
             .addOnFailureListener {
@@ -190,14 +223,15 @@ class TranslatorService : Service() {
 
 class TranslationOverlayView(context: Context) : View(context) {
     private var blocks: List<Pair<Rect, String>> = emptyList()
+    private val viewLocation = IntArray(2)
 
     private val bgPaint = Paint().apply {
-        color = Color.argb(210, 15, 15, 15)
+        color = Color.argb(225, 18, 18, 18)
         style = Paint.Style.FILL
     }
-    private val textPaint = Paint().apply {
+    private val textPaint = TextPaint().apply {
         color = Color.WHITE
-        textSize = 36f
+        textSize = 34f
         isAntiAlias = true
     }
 
@@ -208,13 +242,40 @@ class TranslationOverlayView(context: Context) : View(context) {
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
+        getLocationOnScreen(viewLocation)
+        val offsetX = viewLocation[0]
+        val offsetY = viewLocation[1]
+        val maxScreenWidth = width - 24
+
         for ((rect, text) in blocks) {
+            val left = (rect.left - offsetX).coerceAtLeast(12)
+            val top = (rect.top - offsetY).coerceAtLeast(12)
+            val availableWidth = (maxScreenWidth - left).coerceAtLeast(180)
+            val boxWidth = rect.width().coerceIn(200, availableWidth)
+
+            val staticLayout = StaticLayout.Builder
+                .obtain(text, 0, text.length, textPaint, boxWidth)
+                .setAlignment(Layout.Alignment.ALIGN_NORMAL)
+                .setLineSpacing(0f, 1.05f)
+                .build()
+
+            val bgRight = (left + boxWidth + 16).toFloat()
+            val bgBottom = (top + staticLayout.height + 16).toFloat()
+
             canvas.drawRoundRect(
-                rect.left.toFloat() - 8, rect.top.toFloat() - 8,
-                rect.right.toFloat() + 8, rect.bottom.toFloat() + 8,
-                12f, 12f, bgPaint
+                (left - 8).toFloat(),
+                (top - 8).toFloat(),
+                bgRight,
+                bgBottom,
+                14f,
+                14f,
+                bgPaint
             )
-            canvas.drawText(text, rect.left.toFloat(), rect.top.toFloat() + 36f, textPaint)
+
+            canvas.save()
+            canvas.translate(left.toFloat(), top.toFloat())
+            staticLayout.draw(canvas)
+            canvas.restore()
         }
     }
 }
