@@ -46,6 +46,7 @@ class TranslatorService : Service() {
     private var currentWidth = 0
     private var currentHeight = 0
     private var activeBlocks: List<TranslatedBlock> = emptyList()
+    private var lastFrameSignature: IntArray? = null
 
     private val recognizer = TextRecognition.getClient(JapaneseTextRecognizerOptions.Builder().build())
     private val translator = Translation.getClient(
@@ -56,6 +57,8 @@ class TranslatorService : Service() {
     )
 
     private val japaneseRegex = Regex("[\\u3040-\\u309F\\u30A0-\\u30FF\\u4E00-\\u9FAF]")
+    private val kanjiRegex = Regex("[\\u4E00-\\u9FAF]")
+    private val cyrillicRegex = Regex("[\\u0400-\\u04FF]")
     private val translationCache = ConcurrentHashMap<String, String>()
     private var lastProcessTime = 0L
     private var isProcessing = false
@@ -111,6 +114,7 @@ class TranslatorService : Service() {
         overlayView = TranslationOverlayView(this) { newW, newH ->
             if (mediaProjection != null && (newW != currentWidth || newH != currentHeight)) {
                 activeBlocks = emptyList()
+                lastFrameSignature = null
                 overlayView.updateBlocks(emptyList())
                 setupOrResizeVirtualDisplay(newW, newH)
             }
@@ -144,11 +148,15 @@ class TranslatorService : Service() {
         }
     }
 
-    private fun isMostlyJapanese(text: String): Boolean {
+    private fun isValidJapanese(text: String): Boolean {
+        // Игнорируем блоки, если в них уже есть кириллица (наш собственный перевод)
+        if (cyrillicRegex.containsMatchIn(text)) return false
         val clean = text.filter { !it.isWhitespace() }
         if (clean.isEmpty()) return false
+        // Разрешаем одиночные кандзи (например, 低, 中, 高)
+        if (clean.length == 1 && kanjiRegex.matches(clean)) return true
         val jpCount = japaneseRegex.findAll(clean).count()
-        return jpCount >= 2 && (jpCount.toFloat() / clean.length) >= 0.35f
+        return jpCount >= 2 && (jpCount.toFloat() / clean.length) >= 0.45f
     }
 
     private fun setupOrResizeVirtualDisplay(width: Int, height: Int) {
@@ -165,7 +173,7 @@ class TranslatorService : Service() {
             val image = reader.acquireLatestImage() ?: return@setOnImageAvailableListener
             val now = System.currentTimeMillis()
 
-            if (isProcessing || now - lastProcessTime < 800) {
+            if (isProcessing || now - lastProcessTime < 750) {
                 image.close()
                 return@setOnImageAvailableListener
             }
@@ -179,9 +187,18 @@ class TranslatorService : Service() {
             val rowStride = planes[0].rowStride
             val rowPadding = rowStride - pixelStride * width
 
-            val bitmap = Bitmap.createBitmap(width + rowPadding / pixelStride, height, Bitmap.Config.ARGB_8888)
-            bitmap.copyPixelsFromBuffer(buffer)
+            val fullBitmap = Bitmap.createBitmap(width + rowPadding / pixelStride, height, Bitmap.Config.ARGB_8888)
+            fullBitmap.copyPixelsFromBuffer(buffer)
             image.close()
+
+            // Обрезаем технический отступ справа, чтобы координаты не съезжали
+            val bitmap = if (rowPadding > 0) {
+                val cropped = Bitmap.createBitmap(fullBitmap, 0, 0, width, height)
+                fullBitmap.recycle()
+                cropped
+            } else {
+                fullBitmap
+            }
 
             processBitmap(bitmap)
         }, mainHandler)
@@ -201,13 +218,39 @@ class TranslatorService : Service() {
         oldReader?.close()
     }
 
+    private fun getFrameSignature(bitmap: Bitmap): IntArray {
+        val grid = 8
+        val sig = IntArray(grid * grid)
+        var idx = 0
+        for (x in 0 until grid) {
+            for (y in 0 until grid) {
+                val px = (bitmap.width * (x + 0.5f) / grid).toInt().coerceIn(0, bitmap.width - 1)
+                val py = (bitmap.height * (y + 0.5f) / grid).toInt().coerceIn(0, bitmap.height - 1)
+                sig[idx++] = bitmap.getPixel(px, py)
+            }
+        }
+        return sig
+    }
+
+    private fun hasScreenChanged(oldSig: IntArray?, newSig: IntArray): Boolean {
+        if (oldSig == null || oldSig.size != newSig.size) return true
+        var changedPoints = 0
+        for (i in newSig.indices) {
+            val diff = abs(Color.red(oldSig[i]) - Color.red(newSig[i])) +
+                    abs(Color.green(oldSig[i]) - Color.green(newSig[i])) +
+                    abs(Color.blue(oldSig[i]) - Color.blue(newSig[i]))
+            if (diff > 35) changedPoints++
+        }
+        // Если изменилось больше 15% контрольных точек (прокрутка, новое окно) — сбрасываем старые плашки
+        return changedPoints > (newSig.size * 0.15f)
+    }
+
     private fun sampleBorderColor(bitmap: Bitmap, rect: Rect): Int {
         val maxX = bitmap.width - 1
         val maxY = bitmap.height - 1
-        if (maxX <= 0 || maxY <= 0) return Color.rgb(20, 20, 20)
+        if (maxX <= 0 || maxY <= 0) return Color.rgb(25, 25, 25)
 
-        // Берём пиксели чуть дальше нашей плашки, чтобы не захватывать её саму
-        val margin = 12
+        val margin = 10
         val bgSamples = mutableListOf<Int>()
         val steps = 6
         for (i in 0..steps) {
@@ -224,20 +267,13 @@ class TranslatorService : Service() {
         val bgR = bgSamples.sumOf { Color.red(it) } / bgSamples.size
         val bgG = bgSamples.sumOf { Color.green(it) } / bgSamples.size
         val bgB = bgSamples.sumOf { Color.blue(it) } / bgSamples.size
-        return Color.rgb(bgR, bgG, bgB)
-    }
-
-    private fun isSameColor(c1: Int, c2: Int): Boolean {
-        val diff = abs(Color.red(c1) - Color.red(c2)) +
-                abs(Color.green(c1) - Color.green(c2)) +
-                abs(Color.blue(c1) - Color.blue(c2))
-        return diff < 45
+        return Color.argb(255, bgR, bgG, bgB)
     }
 
     private fun extractColors(bitmap: Bitmap, rect: Rect): Pair<Int, Int> {
         val maxX = bitmap.width - 1
         val maxY = bitmap.height - 1
-        if (maxX <= 0 || maxY <= 0) return Color.rgb(20, 20, 20) to Color.WHITE
+        if (maxX <= 0 || maxY <= 0) return Color.rgb(25, 25, 25) to Color.WHITE
 
         val bgColor = sampleBorderColor(bitmap, rect)
         val bgR = Color.red(bgColor)
@@ -254,8 +290,7 @@ class TranslatorService : Service() {
                 val dr = Color.red(p) - bgR
                 val dg = Color.green(p) - bgG
                 val db = Color.blue(p) - bgB
-                val distSq = dr * dr + dg * dg + db * db
-                interior.add(p to distSq)
+                interior.add(p to (dr * dr + dg * dg + db * db))
             }
         }
 
@@ -267,7 +302,7 @@ class TranslatorService : Service() {
             val tG = topContrast.sumOf { Color.green(it.first) } / topContrast.size
             val tB = topContrast.sumOf { Color.blue(it.first) } / topContrast.size
             val textLum = (0.299 * tR + 0.587 * tG + 0.114 * tB) / 255.0
-            if (abs(bgLum - textLum) < 0.30) {
+            if (abs(bgLum - textLum) < 0.35) {
                 if (bgLum < 0.5) Color.WHITE else Color.BLACK
             } else {
                 Color.rgb(tR, tG, tB)
@@ -279,25 +314,38 @@ class TranslatorService : Service() {
         return bgColor to textColor
     }
 
+    private fun overlapsActiveBlock(rect: Rect, existing: List<TranslatedBlock>): Boolean {
+        for (block in existing) {
+            val padded = Rect(
+                block.rect.left - 16,
+                block.rect.top - 12,
+                block.rect.right + 16,
+                block.rect.bottom + 12
+            )
+            if (Rect.intersects(padded, rect)) return true
+        }
+        return false
+    }
+
     private fun processBitmap(bitmap: Bitmap) {
+        val currentSig = getFrameSignature(bitmap)
+        val screenChanged = hasScreenChanged(lastFrameSignature, currentSig)
+
+        if (screenChanged) {
+            lastFrameSignature = currentSig
+            activeBlocks = emptyList()
+            overlayView.updateBlocks(emptyList())
+        }
+
         val inputImage = InputImage.fromBitmap(bitmap, 0)
         recognizer.process(inputImage)
             .addOnSuccessListener { visionText ->
-                val jpBlocks = visionText.textBlocks.filter {
-                    it.boundingBox != null && isMostlyJapanese(it.text)
-                }
-
-                // Сохраняем старые плашки, если фон вокруг них не изменился (анти-мигание)
-                val keptOldBlocks = activeBlocks.filter { old ->
-                    val overlappedByNew = jpBlocks.any { Rect.intersects(old.rect, it.boundingBox!!) }
-                    if (overlappedByNew) return@filter false
-                    val currentBg = sampleBorderColor(bitmap, old.rect)
-                    isSameColor(currentBg, old.bgColor)
+                val jpBlocks = visionText.textBlocks.filter { block ->
+                    val box = block.boundingBox ?: return@filter false
+                    isValidJapanese(block.text) && !overlapsActiveBlock(box, activeBlocks)
                 }
 
                 if (jpBlocks.isEmpty()) {
-                    activeBlocks = keptOldBlocks
-                    overlayView.updateBlocks(activeBlocks)
                     isProcessing = false
                     bitmap.recycle()
                     return@addOnSuccessListener
@@ -311,22 +359,22 @@ class TranslatorService : Service() {
                         .average()
                         .takeIf { !it.isNaN() }
                         ?.toFloat() ?: box.height().toFloat()
-                    val textSize = (avgLineHeight * 1.0f).coerceIn(30f, 80f)
+                    val textSize = (avgLineHeight * 0.78f).coerceIn(24f, 44f)
                     Triple(block.text, box, Triple(bgColor, textColor, textSize))
                 }
                 bitmap.recycle()
 
-                val translatedResults = keptOldBlocks.toMutableList()
+                val newResults = activeBlocks.toMutableList()
                 var completed = 0
 
                 for ((origText, box, style) in prepared) {
                     val (bgColor, textColor, textSize) = style
                     val cached = translationCache[origText]
                     if (cached != null) {
-                        translatedResults.add(TranslatedBlock(box, cached, bgColor, textColor, textSize))
+                        newResults.add(TranslatedBlock(box, cached, bgColor, textColor, textSize))
                         completed++
                         if (completed == prepared.size) {
-                            activeBlocks = translatedResults
+                            activeBlocks = newResults
                             overlayView.updateBlocks(activeBlocks)
                             isProcessing = false
                         }
@@ -334,12 +382,12 @@ class TranslatorService : Service() {
                         translator.translate(origText)
                             .addOnSuccessListener { ruText ->
                                 translationCache[origText] = ruText
-                                translatedResults.add(TranslatedBlock(box, ruText, bgColor, textColor, textSize))
+                                newResults.add(TranslatedBlock(box, ruText, bgColor, textColor, textSize))
                             }
                             .addOnCompleteListener {
                                 completed++
                                 if (completed == prepared.size) {
-                                    activeBlocks = translatedResults
+                                    activeBlocks = newResults
                                     overlayView.updateBlocks(activeBlocks)
                                     isProcessing = false
                                 }
@@ -399,10 +447,10 @@ class TranslationOverlayView(
 
         for (block in blocks) {
             val rect = block.rect
-            val left = (rect.left - offsetX).coerceAtLeast(12)
-            val top = (rect.top - offsetY).coerceAtLeast(12)
-            val availableWidth = (maxScreenWidth - left).coerceAtLeast(160)
-            val boxWidth = rect.width().coerceIn(160, availableWidth)
+            val left = (rect.left - offsetX).coerceAtLeast(8)
+            val top = (rect.top - offsetY).coerceAtLeast(8)
+            val availableWidth = (maxScreenWidth - left).coerceAtLeast(140)
+            val boxWidth = maxOf(rect.width() + 24, 140).coerceAtMost(availableWidth)
 
             bgPaint.color = block.bgColor
             textPaint.color = block.textColor
@@ -414,18 +462,12 @@ class TranslationOverlayView(
                 .setLineSpacing(0f, 1.05f)
                 .build()
 
-            val bgRight = (left + maxOf(boxWidth, rect.width()) + 10).toFloat()
-            val bgBottom = (top + maxOf(staticLayout.height, rect.height()) + 10).toFloat()
+            val bgLeft = (left - 14).toFloat().coerceAtLeast(0f)
+            val bgTop = (top - 8).toFloat().coerceAtLeast(0f)
+            val bgRight = (left + maxOf(boxWidth, rect.width()) + 14).toFloat()
+            val bgBottom = (top + maxOf(staticLayout.height, rect.height()) + 8).toFloat()
 
-            canvas.drawRoundRect(
-                (left - 8).toFloat(),
-                (top - 8).toFloat(),
-                bgRight,
-                bgBottom,
-                10f,
-                10f,
-                bgPaint
-            )
+            canvas.drawRoundRect(bgLeft, bgTop, bgRight, bgBottom, 10f, 10f, bgPaint)
 
             canvas.save()
             canvas.translate(left.toFloat(), top.toFloat())
