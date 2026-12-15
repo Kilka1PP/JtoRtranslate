@@ -83,7 +83,7 @@ class TranslatorService : Service() {
         }, mainHandler)
 
         val (w, h) = getRealScreenSize()
-        setupVirtualDisplay(w, h)
+        setupOrResizeVirtualDisplay(w, h)
 
         return START_STICKY
     }
@@ -110,7 +110,7 @@ class TranslatorService : Service() {
         overlayView = TranslationOverlayView(this) { newW, newH ->
             if (mediaProjection != null && (newW != currentWidth || newH != currentHeight)) {
                 overlayView.updateBlocks(emptyList())
-                setupVirtualDisplay(newW, newH)
+                setupOrResizeVirtualDisplay(newW, newH)
             }
         }
         val params = WindowManager.LayoutParams(
@@ -149,24 +149,17 @@ class TranslatorService : Service() {
         return jpCount >= 2 && (jpCount.toFloat() / clean.length) >= 0.35f
     }
 
-    private fun setupVirtualDisplay(width: Int, height: Int) {
+    private fun setupOrResizeVirtualDisplay(width: Int, height: Int) {
         if (width <= 0 || height <= 0) return
-
-        virtualDisplay?.release()
-        imageReader?.close()
 
         currentWidth = width
         currentHeight = height
         val density = resources.displayMetrics.densityDpi
 
-        imageReader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
-        virtualDisplay = mediaProjection?.createVirtualDisplay(
-            "ScreenTranslator", width, height, density,
-            DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-            imageReader?.surface, null, null
-        )
+        val oldReader = imageReader
+        val newReader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
 
-        imageReader?.setOnImageAvailableListener({ reader ->
+        newReader.setOnImageAvailableListener({ reader ->
             val image = reader.acquireLatestImage() ?: return@setOnImageAvailableListener
             val now = System.currentTimeMillis()
 
@@ -190,6 +183,21 @@ class TranslatorService : Service() {
 
             processBitmap(bitmap)
         }, mainHandler)
+
+        if (virtualDisplay == null) {
+            virtualDisplay = mediaProjection?.createVirtualDisplay(
+                "ScreenTranslator", width, height, density,
+                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+                newReader.surface, null, null
+            )
+        } else {
+            // Меняем размер без пересоздания VirtualDisplay (требование Android 14+)
+            virtualDisplay?.resize(width, height, density)
+            virtualDisplay?.surface = newReader.surface
+        }
+
+        imageReader = newReader
+        oldReader?.close()
     }
 
     private fun extractColors(bitmap: Bitmap, rect: Rect): Pair<Int, Int> {
@@ -197,7 +205,6 @@ class TranslatorService : Service() {
         val maxY = bitmap.height - 1
         if (maxX <= 0 || maxY <= 0) return Color.argb(235, 20, 20, 20) to Color.WHITE
 
-        // 1. Берём цвет фона по периметру вокруг блока текста
         val margin = 5
         val bgSamples = mutableListOf<Int>()
         val steps = 6
@@ -217,7 +224,6 @@ class TranslatorService : Service() {
         val bgB = bgSamples.sumOf { Color.blue(it) } / bgSamples.size
         val bgColor = Color.argb(242, bgR, bgG, bgB)
 
-        // 2. Ищем цвет текста внутри блока (самые контрастные к фону пиксели)
         val interior = mutableListOf<Pair<Int, Int>>()
         val grid = 6
         for (ix in 1 until grid) {
@@ -267,7 +273,6 @@ class TranslatorService : Service() {
                     return@addOnSuccessListener
                 }
 
-                // Сразу снимаем цвета и размер шрифта, чтобы освободить bitmap
                 val prepared = jpBlocks.map { block ->
                     val box = block.boundingBox!!
                     val (bgColor, textColor) = extractColors(bitmap, box)
