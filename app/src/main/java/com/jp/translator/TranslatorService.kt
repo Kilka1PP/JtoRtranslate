@@ -36,7 +36,6 @@ class TranslatorService : Service() {
             .build()
     )
 
-    // Регулярное выражение для поиска хираганы, катаканы и кандзи
     private val japaneseRegex = Regex("[\\u3040-\\u309F\\u30A0-\\u30FF\\u4E00-\\u9FAF]")
     private var lastProcessTime = 0L
     private var isProcessing = false
@@ -85,7 +84,6 @@ class TranslatorService : Service() {
             WindowManager.LayoutParams.MATCH_PARENT,
             WindowManager.LayoutParams.MATCH_PARENT,
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-            // Эти флаги позволяют нажимать сквозь текст перевода
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                     WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
                     WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
@@ -99,6 +97,15 @@ class TranslatorService : Service() {
         val width = metrics.widthPixels
         val height = metrics.heightPixels
         val density = metrics.densityDpi
+        val mainHandler = Handler(Looper.getMainLooper())
+
+        // Обязательно для Android 14+ перед вызовом createVirtualDisplay
+        mediaProjection?.registerCallback(object : MediaProjection.Callback() {
+            override fun onStop() {
+                super.onStop()
+                stopSelf()
+            }
+        }, mainHandler)
 
         imageReader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
         virtualDisplay = mediaProjection?.createVirtualDisplay(
@@ -111,7 +118,6 @@ class TranslatorService : Service() {
             val image = reader.acquireLatestImage() ?: return@setOnImageAvailableListener
             val now = System.currentTimeMillis()
 
-            // Сканируем экран раз в 800 мс, чтобы не перегревать телефон
             if (isProcessing || now - lastProcessTime < 800) {
                 image.close()
                 return@setOnImageAvailableListener
@@ -131,7 +137,7 @@ class TranslatorService : Service() {
             image.close()
 
             processBitmap(bitmap)
-        }, Handler(Looper.getMainLooper()))
+        }, mainHandler)
     }
 
     private fun processBitmap(bitmap: Bitmap) {
@@ -176,7 +182,9 @@ class TranslatorService : Service() {
         virtualDisplay?.release()
         mediaProjection?.stop()
         imageReader?.close()
-        windowManager.removeView(overlayView)
+        if (::overlayView.isInitialized) {
+            windowManager.removeView(overlayView)
+        }
     }
 }
 
