@@ -507,4 +507,115 @@ class TranslatorService : Service() {
 
 class TranslationOverlayView(
     context: Context,
-    private val on
+    private val onScreenResized: (Int, Int) -> Unit
+) : View(context) {
+    private var blocks: List<TranslatedBlock> = emptyList()
+    private val viewLocation = IntArray(2)
+    private var fadeAnimator: ValueAnimator? = null
+
+    private val shadowPaint = Paint().apply {
+        color = Color.argb(75, 0, 0, 0)
+        style = Paint.Style.FILL
+        isAntiAlias = true
+    }
+    private val bgPaint = Paint().apply {
+        style = Paint.Style.FILL
+        isAntiAlias = true
+    }
+    private val borderPaint = Paint().apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 2.5f
+        isAntiAlias = true
+    }
+    private val textFillPaint = TextPaint().apply {
+        style = Paint.Style.FILL
+        isAntiAlias = true
+        typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+    }
+    private val textStrokePaint = TextPaint().apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 4f
+        strokeJoin = Paint.Join.ROUND
+        isAntiAlias = true
+        typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+    }
+
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        if (w > 0 && h > 0 && (w != oldw || h != oldh)) {
+            onScreenResized(w, h)
+        }
+    }
+
+    fun updateBlocks(newBlocks: List<TranslatedBlock>, smoothFade: Boolean) {
+        fadeAnimator?.cancel()
+        blocks = newBlocks
+        if (smoothFade && newBlocks.isNotEmpty()) {
+            alpha = 0f
+            invalidate()
+            fadeAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
+                duration = 180L
+                addUpdateListener { anim ->
+                    alpha = anim.animatedValue as Float
+                }
+                start()
+            }
+        } else {
+            alpha = 1f
+            postInvalidate()
+        }
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        getLocationOnScreen(viewLocation)
+        val offsetX = viewLocation[0]
+        val offsetY = viewLocation[1]
+        val maxScreenWidth = width - 28
+
+        for (block in blocks) {
+            val rect = block.rect
+            val left = (rect.left - offsetX).coerceAtLeast(10)
+            val top = (rect.top - offsetY).coerceAtLeast(10)
+            val availableWidth = (maxScreenWidth - left).coerceAtLeast(140)
+            val boxWidth = maxOf(rect.width() + 24, 140).coerceAtMost(availableWidth)
+
+            bgPaint.color = block.bgColor
+            borderPaint.color = block.borderColor
+
+            textFillPaint.color = block.textColor
+            textFillPaint.textSize = block.textSize
+
+            textStrokePaint.color = block.strokeColor
+            textStrokePaint.textSize = block.textSize
+
+            val fillLayout = StaticLayout.Builder
+                .obtain(block.text, 0, block.text.length, textFillPaint, boxWidth)
+                .setAlignment(Layout.Alignment.ALIGN_NORMAL)
+                .setLineSpacing(0f, 1.08f)
+                .build()
+
+            val strokeLayout = StaticLayout.Builder
+                .obtain(block.text, 0, block.text.length, textStrokePaint, boxWidth)
+                .setAlignment(Layout.Alignment.ALIGN_NORMAL)
+                .setLineSpacing(0f, 1.08f)
+                .build()
+
+            val bgLeft = (left - 14).toFloat().coerceAtLeast(0f)
+            val bgTop = (top - 8).toFloat().coerceAtLeast(0f)
+            val bgRight = (left + maxOf(boxWidth, rect.width()) + 14).toFloat()
+            val bgBottom = (top + maxOf(fillLayout.height, rect.height()) + 8).toFloat()
+            val radius = 16f
+
+            canvas.drawRoundRect(bgLeft + 2f, bgTop + 5f, bgRight + 2f, bgBottom + 5f, radius, radius, shadowPaint)
+            canvas.drawRoundRect(bgLeft, bgTop, bgRight, bgBottom, radius, radius, bgPaint)
+            canvas.drawRoundRect(bgLeft, bgTop, bgRight, bgBottom, radius, radius, borderPaint)
+
+            canvas.save()
+            canvas.translate(left.toFloat(), top.toFloat())
+            strokeLayout.draw(canvas)
+            fillLayout.draw(canvas)
+            canvas.restore()
+        }
+    }
+}
