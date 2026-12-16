@@ -1,5 +1,6 @@
 package com.jp.translator
 
+import android.animation.ValueAnimator
 import android.app.*
 import android.content.Context
 import android.content.Intent
@@ -23,7 +24,12 @@ import com.google.mlkit.nl.translate.TranslatorOptions
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.japanese.JapaneseTextRecognizerOptions
+import org.json.JSONArray
+import java.net.HttpURLConnection
+import java.net.URL
+import java.net.URLEncoder
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
 import kotlin.math.abs
 
 data class TranslatedBlock(
@@ -31,14 +37,8 @@ data class TranslatedBlock(
     val text: String,
     val bgColor: Int,
     val textColor: Int,
-    val textSize: Float
-)
-
-data class DetectedText(
-    val text: String,
-    val rect: Rect,
-    val bgColor: Int,
-    val textColor: Int,
+    val strokeColor: Int,
+    val borderColor: Int,
     val textSize: Float
 )
 
@@ -50,18 +50,18 @@ class TranslatorService : Service() {
     private lateinit var windowManager: WindowManager
     private lateinit var overlayView: TranslationOverlayView
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val networkExecutor = Executors.newFixedThreadPool(3)
 
     private var currentWidth = 0
     private var currentHeight = 0
     private var isProcessing = false
     private var isRunning = false
 
-    // Храним текст с прошлого кадра для проверки неподвижности
-    private var previousDetected: List<DetectedText> = emptyList()
-    private var displayedKeys: Set<String> = emptySet()
+    private var hasOverlay = false
+    private var stableSignature: IntArray? = null
 
     private val recognizer = TextRecognition.getClient(JapaneseTextRecognizerOptions.Builder().build())
-    private val translator = Translation.getClient(
+    private val offlineTranslator = Translation.getClient(
         TranslatorOptions.Builder()
             .setSourceLanguage(TranslateLanguage.JAPANESE)
             .setTargetLanguage(TranslateLanguage.RUSSIAN)
@@ -75,10 +75,12 @@ class TranslatorService : Service() {
     private val scanLoop = object : Runnable {
         override fun run() {
             if (!isRunning) return
-            if (!isProcessing && imageReader != null) {
-                captureCleanFrame()
+            val nextDelay = if (!isProcessing && imageReader != null) {
+                checkAndProcessFrame()
+            } else {
+                500L
             }
-            mainHandler.postDelayed(this, 1000)
+            mainHandler.postDelayed(this, nextDelay)
         }
     }
 
@@ -110,7 +112,7 @@ class TranslatorService : Service() {
 
         isRunning = true
         mainHandler.removeCallbacks(scanLoop)
-        mainHandler.postDelayed(scanLoop, 800)
+        mainHandler.postDelayed(scanLoop, 600)
 
         return START_STICKY
     }
@@ -122,7 +124,7 @@ class TranslatorService : Service() {
 
         val notification = Notification.Builder(this, channelId)
             .setContentTitle("Переводчик активен")
-            .setContentText("Распознавание неподвижного японского текста")
+            .setContentText("Перевод японского текста в реальном времени")
             .setSmallIcon(android.R.drawable.ic_menu_search)
             .build()
 
@@ -136,9 +138,9 @@ class TranslatorService : Service() {
     private fun setupOverlay() {
         overlayView = TranslationOverlayView(this) { newW, newH ->
             if (mediaProjection != null && (newW != currentWidth || newH != currentHeight)) {
-                previousDetected = emptyList()
-                displayedKeys = emptySet()
-                overlayView.updateBlocks(emptyList())
+                hasOverlay = false
+                stableSignature = null
+                overlayView.updateBlocks(emptyList(), false)
                 setupOrResizeVirtualDisplay(newW, newH)
             }
         }
@@ -196,52 +198,81 @@ class TranslatorService : Service() {
         oldReader?.close()
     }
 
-    private fun captureCleanFrame() {
-        isProcessing = true
-        val hadOverlay = displayedKeys.isNotEmpty()
+    private fun acquireBitmap(): Bitmap? {
+        val image = imageReader?.acquireLatestImage() ?: return null
+        val planes = image.planes
+        val buffer = planes[0].buffer
+        val pixelStride = planes[0].pixelStride
+        val rowStride = planes[0].rowStride
+        val rowPadding = rowStride - pixelStride * currentWidth
 
-        // Прячем плашки на мгновение, чтобы OCR увидел чистый японский текст
-        if (hadOverlay) {
-            overlayView.visibility = View.INVISIBLE
+        val fullBitmap = Bitmap.createBitmap(
+            currentWidth + rowPadding / pixelStride,
+            currentHeight,
+            Bitmap.Config.ARGB_8888
+        )
+        fullBitmap.copyPixelsFromBuffer(buffer)
+        image.close()
+
+        return if (rowPadding > 0) {
+            val cropped = Bitmap.createBitmap(fullBitmap, 0, 0, currentWidth, currentHeight)
+            fullBitmap.recycle()
+            cropped
+        } else {
+            fullBitmap
+        }
+    }
+
+    private fun getFrameSignature(bitmap: Bitmap): IntArray {
+        val grid = 10
+        val sig = IntArray(grid * grid)
+        var idx = 0
+        for (x in 0 until grid) {
+            for (y in 0 until grid) {
+                val px = (bitmap.width * (x + 0.5f) / grid).toInt().coerceIn(0, bitmap.width - 1)
+                val py = (bitmap.height * (y + 0.5f) / grid).toInt().coerceIn(0, bitmap.height - 1)
+                sig[idx++] = bitmap.getPixel(px, py)
+            }
+        }
+        return sig
+    }
+
+    private fun hasScreenChanged(oldSig: IntArray, newSig: IntArray): Boolean {
+        if (oldSig.size != newSig.size) return true
+        var changedPoints = 0
+        for (i in newSig.indices) {
+            val diff = abs(Color.red(oldSig[i]) - Color.red(newSig[i])) +
+                    abs(Color.green(oldSig[i]) - Color.green(newSig[i])) +
+                    abs(Color.blue(oldSig[i]) - Color.blue(newSig[i]))
+            if (diff > 40) changedPoints++
+        }
+        return changedPoints > (newSig.size * 0.14f)
+    }
+
+    private fun checkAndProcessFrame(): Long {
+        val bitmap = acquireBitmap() ?: return 500L
+        val currentSig = getFrameSignature(bitmap)
+
+        if (hasOverlay) {
+            if (stableSignature == null) {
+                stableSignature = currentSig
+                bitmap.recycle()
+                return 600L
+            }
+            if (!hasScreenChanged(stableSignature!!, currentSig)) {
+                bitmap.recycle()
+                return 600L
+            }
+            hasOverlay = false
+            stableSignature = null
+            overlayView.updateBlocks(emptyList(), false)
+            bitmap.recycle()
+            return 250L
         }
 
-        val delayMs = if (hadOverlay) 45L else 0L
-        mainHandler.postDelayed({
-            val image = imageReader?.acquireLatestImage()
-            if (hadOverlay) {
-                overlayView.visibility = View.VISIBLE
-            }
-
-            if (image == null) {
-                // Если нового кадра нет, экран полностью статичен — оставляем всё как есть
-                isProcessing = false
-                return@postDelayed
-            }
-
-            val planes = image.planes
-            val buffer = planes[0].buffer
-            val pixelStride = planes[0].pixelStride
-            val rowStride = planes[0].rowStride
-            val rowPadding = rowStride - pixelStride * currentWidth
-
-            val fullBitmap = Bitmap.createBitmap(
-                currentWidth + rowPadding / pixelStride,
-                currentHeight,
-                Bitmap.Config.ARGB_8888
-            )
-            fullBitmap.copyPixelsFromBuffer(buffer)
-            image.close()
-
-            val bitmap = if (rowPadding > 0) {
-                val cropped = Bitmap.createBitmap(fullBitmap, 0, 0, currentWidth, currentHeight)
-                fullBitmap.recycle()
-                cropped
-            } else {
-                fullBitmap
-            }
-
-            processBitmap(bitmap)
-        }, delayMs)
+        isProcessing = true
+        processBitmap(bitmap)
+        return 600L
     }
 
     private fun isValidJapanese(text: String): Boolean {
@@ -252,152 +283,211 @@ class TranslatorService : Service() {
         return jpCount >= 2 && (jpCount.toFloat() / clean.length) >= 0.45f
     }
 
-    private fun isTextStationary(curr: DetectedText, prevList: List<DetectedText>): Boolean {
-        return prevList.any { prev ->
-            prev.text == curr.text &&
-                    abs(prev.rect.left - curr.rect.left) < 30 &&
-                    abs(prev.rect.top - curr.rect.top) < 30
+    private fun computeBlockStyle(
+        bitmap: Bitmap,
+        rect: Rect,
+        bgMode: String,
+        highContrast: Boolean
+    ): IntArray {
+        val maxX = bitmap.width - 1
+        val maxY = bitmap.height - 1
+
+        // 1. Определяем цвет фона по настройкам
+        val bgColor = when (bgMode) {
+            "dark" -> Color.argb(245, 24, 26, 30)
+            "light" -> Color.argb(245, 246, 247, 250)
+            "glass" -> Color.argb(190, 18, 20, 24)
+            else -> {
+                if (maxX <= 0 || maxY <= 0) {
+                    Color.argb(245, 24, 26, 30)
+                } else {
+                    val margin = 8
+                    val bgSamples = mutableListOf<Int>()
+                    val steps = 6
+                    for (i in 0..steps) {
+                        val x = (rect.left + (rect.width() * i) / steps).coerceIn(0, maxX)
+                        val yTop = (rect.top - margin).coerceIn(0, maxY)
+                        val yBot = (rect.bottom + margin).coerceIn(0, maxY)
+                        bgSamples.add(bitmap.getPixel(x, yTop))
+                        bgSamples.add(bitmap.getPixel(x, yBot))
+                    }
+                    val yMid = rect.centerY().coerceIn(0, maxY)
+                    bgSamples.add(bitmap.getPixel((rect.left - margin).coerceIn(0, maxX), yMid))
+                    bgSamples.add(bitmap.getPixel((rect.right + margin).coerceIn(0, maxX), yMid))
+
+                    val bgR = bgSamples.sumOf { Color.red(it) } / bgSamples.size
+                    val bgG = bgSamples.sumOf { Color.green(it) } / bgSamples.size
+                    val bgB = bgSamples.sumOf { Color.blue(it) } / bgSamples.size
+                    Color.argb(248, bgR, bgG, bgB)
+                }
+            }
+        }
+
+        val bgR = Color.red(bgColor)
+        val bgG = Color.green(bgColor)
+        val bgB = Color.blue(bgColor)
+        val bgLum = (0.299 * bgR + 0.587 * bgG + 0.114 * bgB) / 255.0
+
+        // 2. Определяем цвет текста (строгий контраст или из оригинала)
+        val textColor = if (highContrast || bgMode != "auto" || maxX <= 0 || maxY <= 0) {
+            if (bgLum < 0.52) Color.WHITE else Color.rgb(20, 22, 26)
+        } else {
+            val interior = mutableListOf<Pair<Int, Int>>()
+            val grid = 6
+            for (ix in 1 until grid) {
+                for (iy in 1 until grid) {
+                    val px = (rect.left + (rect.width() * ix) / grid).coerceIn(0, maxX)
+                    val py = (rect.top + (rect.height() * iy) / grid).coerceIn(0, maxY)
+                    val p = bitmap.getPixel(px, py)
+                    val dr = Color.red(p) - bgR
+                    val dg = Color.green(p) - bgG
+                    val db = Color.blue(p) - bgB
+                    interior.add(p to (dr * dr + dg * dg + db * db))
+                }
+            }
+            val topContrast = interior.sortedByDescending { it.second }.take(6).filter { it.second > 2500 }
+            if (topContrast.isNotEmpty()) {
+                val tR = topContrast.sumOf { Color.red(it.first) } / topContrast.size
+                val tG = topContrast.sumOf { Color.green(it.first) } / topContrast.size
+                val tB = topContrast.sumOf { Color.blue(it.first) } / topContrast.size
+                Color.rgb(tR, tG, tB)
+            } else {
+                if (bgLum < 0.52) Color.WHITE else Color.rgb(20, 22, 26)
+            }
+        }
+
+        // 3. Цвет обводки текста и тонкой рамки карточки
+        val textLum = (0.299 * Color.red(textColor) + 0.587 * Color.green(textColor) + 0.114 * Color.blue(textColor)) / 255.0
+        val strokeColor = if (textLum > 0.5) Color.argb(190, 0, 0, 0) else Color.argb(180, 255, 255, 255)
+        val borderColor = if (bgLum < 0.52) Color.argb(65, 255, 255, 255) else Color.argb(55, 0, 0, 0)
+
+        return intArrayOf(bgColor, textColor, strokeColor, borderColor)
+    }
+
+    private fun translateText(text: String, useOnline: Boolean, onResult: (String) -> Unit) {
+        val cacheKey = (if (useOnline) "on:" else "off:") + text
+        val cached = translationCache[cacheKey]
+        if (cached != null) {
+            onResult(cached)
+            return
+        }
+
+        if (useOnline) {
+            networkExecutor.execute {
+                val onlineRes = fetchGoogleTranslate(text)
+                if (!onlineRes.isNullOrBlank()) {
+                    translationCache[cacheKey] = onlineRes
+                    mainHandler.post { onResult(onlineRes) }
+                } else {
+                    // Если нет сети — подстраховываемся офлайн-словарём
+                    mainHandler.post { translateOffline(text, cacheKey, onResult) }
+                }
+            }
+        } else {
+            translateOffline(text, cacheKey, onResult)
         }
     }
 
-    private fun extractColors(bitmap: Bitmap, rect: Rect): Pair<Int, Int> {
-        val maxX = bitmap.width - 1
-        val maxY = bitmap.height - 1
-        if (maxX <= 0 || maxY <= 0) return Color.rgb(25, 25, 25) to Color.WHITE
-
-        val margin = 8
-        val bgSamples = mutableListOf<Int>()
-        val steps = 6
-        for (i in 0..steps) {
-            val x = (rect.left + (rect.width() * i) / steps).coerceIn(0, maxX)
-            val yTop = (rect.top - margin).coerceIn(0, maxY)
-            val yBot = (rect.bottom + margin).coerceIn(0, maxY)
-            bgSamples.add(bitmap.getPixel(x, yTop))
-            bgSamples.add(bitmap.getPixel(x, yBot))
-        }
-        val yMid = rect.centerY().coerceIn(0, maxY)
-        bgSamples.add(bitmap.getPixel((rect.left - margin).coerceIn(0, maxX), yMid))
-        bgSamples.add(bitmap.getPixel((rect.right + margin).coerceIn(0, maxX), yMid))
-
-        val bgR = bgSamples.sumOf { Color.red(it) } / bgSamples.size
-        val bgG = bgSamples.sumOf { Color.green(it) } / bgSamples.size
-        val bgB = bgSamples.sumOf { Color.blue(it) } / bgSamples.size
-        val bgColor = Color.argb(255, bgR, bgG, bgB)
-
-        val interior = mutableListOf<Pair<Int, Int>>()
-        val grid = 6
-        for (ix in 1 until grid) {
-            for (iy in 1 until grid) {
-                val px = (rect.left + (rect.width() * ix) / grid).coerceIn(0, maxX)
-                val py = (rect.top + (rect.height() * iy) / grid).coerceIn(0, maxY)
-                val p = bitmap.getPixel(px, py)
-                val dr = Color.red(p) - bgR
-                val dg = Color.green(p) - bgG
-                val db = Color.blue(p) - bgB
-                interior.add(p to (dr * dr + dg * dg + db * db))
+    private fun translateOffline(text: String, cacheKey: String, onResult: (String) -> Unit) {
+        offlineTranslator.translate(text)
+            .addOnSuccessListener { ruText ->
+                translationCache[cacheKey] = ruText
+                onResult(ruText)
             }
-        }
+            .addOnFailureListener {
+                onResult(text)
+            }
+    }
 
-        val topContrast = interior.sortedByDescending { it.second }.take(6).filter { it.second > 2500 }
-        val bgLum = (0.299 * bgR + 0.587 * bgG + 0.114 * bgB) / 255.0
-
-        val textColor = if (topContrast.isNotEmpty()) {
-            val tR = topContrast.sumOf { Color.red(it.first) } / topContrast.size
-            val tG = topContrast.sumOf { Color.green(it.first) } / topContrast.size
-            val tB = topContrast.sumOf { Color.blue(it.first) } / topContrast.size
-            val textLum = (0.299 * tR + 0.587 * tG + 0.114 * tB) / 255.0
-            if (abs(bgLum - textLum) < 0.35) {
-                if (bgLum < 0.5) Color.WHITE else Color.BLACK
+    private fun fetchGoogleTranslate(text: String): String? {
+        return try {
+            val encoded = URLEncoder.encode(text, "UTF-8")
+            val url = URL("https://translate.googleapis.com/translate_a/single?client=gtx&sl=ja&tl=ru&dt=t&q=$encoded")
+            val conn = (url.openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 2500
+                readTimeout = 2500
+                setRequestProperty("User-Agent", "Mozilla/5.0")
+            }
+            if (conn.responseCode == 200) {
+                val response = conn.inputStream.bufferedReader().use { it.readText() }
+                val jsonArray = JSONArray(response).getJSONArray(0)
+                val sb = StringBuilder()
+                for (i in 0 until jsonArray.length()) {
+                    sb.append(jsonArray.getJSONArray(i).getString(0))
+                }
+                sb.toString()
             } else {
-                Color.rgb(tR, tG, tB)
+                null
             }
-        } else {
-            if (bgLum < 0.5) Color.WHITE else Color.BLACK
+        } catch (_: Exception) {
+            null
         }
-
-        return bgColor to textColor
     }
 
     private fun processBitmap(bitmap: Bitmap) {
+        val prefs = getSharedPreferences("jp_translator_prefs", Context.MODE_PRIVATE)
+        val useOnline = prefs.getBoolean("use_online", false)
+        val bgMode = prefs.getString("bg_mode", "auto") ?: "auto"
+        val highContrast = prefs.getBoolean("high_contrast", true)
+        val smoothFade = prefs.getBoolean("smooth_fade", true)
+
         val inputImage = InputImage.fromBitmap(bitmap, 0)
         recognizer.process(inputImage)
             .addOnSuccessListener { visionText ->
-                val currentDetected = visionText.textBlocks.mapNotNull { block ->
-                    val box = block.boundingBox ?: return@mapNotNull null
-                    if (!isValidJapanese(block.text)) return@mapNotNull null
+                val jpBlocks = visionText.textBlocks.filter {
+                    it.boundingBox != null && isValidJapanese(it.text)
+                }
 
-                    val (bgColor, textColor) = extractColors(bitmap, box)
+                if (jpBlocks.isEmpty()) {
+                    bitmap.recycle()
+                    isProcessing = false
+                    return@addOnSuccessListener
+                }
+
+                val prepared = jpBlocks.map { block ->
+                    val box = block.boundingBox!!
+                    val colors = computeBlockStyle(bitmap, box, bgMode, highContrast)
                     val avgLineHeight = block.lines
                         .mapNotNull { it.boundingBox?.height() }
                         .average()
                         .takeIf { !it.isNaN() }
                         ?.toFloat() ?: box.height().toFloat()
                     val textSize = (avgLineHeight * 0.85f).coerceIn(26f, 48f)
-
-                    DetectedText(block.text, box, bgColor, textColor, textSize)
+                    Triple(block.text, box, Pair(colors, textSize))
                 }
                 bitmap.recycle()
-
-                // Берём только тот текст, который не двигался с прошлого кадра
-                val stationaryBlocks = currentDetected.filter { isTextStationary(it, previousDetected) }
-                previousDetected = currentDetected
-
-                if (stationaryBlocks.isEmpty()) {
-                    if (displayedKeys.isNotEmpty()) {
-                        displayedKeys = emptySet()
-                        overlayView.updateBlocks(emptyList())
-                    }
-                    isProcessing = false
-                    return@addOnSuccessListener
-                }
-
-                // Проверяем, изменился ли набор неподвижного текста на экране
-                val newKeys = stationaryBlocks.map {
-                    "${it.text}_${it.rect.left / 20}_${it.rect.top / 20}"
-                }.toSet()
-
-                if (newKeys == displayedKeys) {
-                    isProcessing = false
-                    return@addOnSuccessListener
-                }
 
                 val translatedResults = mutableListOf<TranslatedBlock>()
                 var completed = 0
 
-                for (item in stationaryBlocks) {
-                    val cached = translationCache[item.text]
-                    if (cached != null) {
+                for ((origText, box, stylePair) in prepared) {
+                    val (colors, textSize) = stylePair
+                    translateText(origText, useOnline) { ruText ->
                         translatedResults.add(
-                            TranslatedBlock(item.rect, cached, item.bgColor, item.textColor, item.textSize)
+                            TranslatedBlock(
+                                rect = box,
+                                text = ruText,
+                                bgColor = colors[0],
+                                textColor = colors[1],
+                                strokeColor = colors[2],
+                                borderColor = colors[3],
+                                textSize = textSize
+                            )
                         )
                         completed++
-                        if (completed == stationaryBlocks.size) {
-                            displayedKeys = newKeys
-                            overlayView.updateBlocks(translatedResults)
+                        if (completed == prepared.size) {
+                            overlayView.updateBlocks(translatedResults, smoothFade)
+                            hasOverlay = true
+                            stableSignature = null
                             isProcessing = false
                         }
-                    } else {
-                        translator.translate(item.text)
-                            .addOnSuccessListener { ruText ->
-                                translationCache[item.text] = ruText
-                                translatedResults.add(
-                                    TranslatedBlock(item.rect, ruText, item.bgColor, item.textColor, item.textSize)
-                                )
-                            }
-                            .addOnCompleteListener {
-                                completed++
-                                if (completed == stationaryBlocks.size) {
-                                    displayedKeys = newKeys
-                                    overlayView.updateBlocks(translatedResults)
-                                    isProcessing = false
-                                }
-                            }
                     }
                 }
             }
             .addOnFailureListener {
-                isProcessing = false
                 bitmap.recycle()
+                isProcessing = false
             }
     }
 
@@ -405,6 +495,7 @@ class TranslatorService : Service() {
         super.onDestroy()
         isRunning = false
         mainHandler.removeCallbacks(scanLoop)
+        networkExecutor.shutdownNow()
         virtualDisplay?.release()
         mediaProjection?.stop()
         imageReader?.close()
@@ -416,65 +507,4 @@ class TranslatorService : Service() {
 
 class TranslationOverlayView(
     context: Context,
-    private val onScreenResized: (Int, Int) -> Unit
-) : View(context) {
-    private var blocks: List<TranslatedBlock> = emptyList()
-    private val viewLocation = IntArray(2)
-
-    private val bgPaint = Paint().apply {
-        style = Paint.Style.FILL
-    }
-    private val textPaint = TextPaint().apply {
-        isAntiAlias = true
-    }
-
-    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
-        super.onSizeChanged(w, h, oldw, oldh)
-        if (w > 0 && h > 0 && (w != oldw || h != oldh)) {
-            onScreenResized(w, h)
-        }
-    }
-
-    fun updateBlocks(newBlocks: List<TranslatedBlock>) {
-        blocks = newBlocks
-        postInvalidate()
-    }
-
-    override fun onDraw(canvas: Canvas) {
-        super.onDraw(canvas)
-        getLocationOnScreen(viewLocation)
-        val offsetX = viewLocation[0]
-        val offsetY = viewLocation[1]
-        val maxScreenWidth = width - 24
-
-        for (block in blocks) {
-            val rect = block.rect
-            val left = (rect.left - offsetX).coerceAtLeast(8)
-            val top = (rect.top - offsetY).coerceAtLeast(8)
-            val availableWidth = (maxScreenWidth - left).coerceAtLeast(140)
-            val boxWidth = maxOf(rect.width() + 24, 140).coerceAtMost(availableWidth)
-
-            bgPaint.color = block.bgColor
-            textPaint.color = block.textColor
-            textPaint.textSize = block.textSize
-
-            val staticLayout = StaticLayout.Builder
-                .obtain(block.text, 0, block.text.length, textPaint, boxWidth)
-                .setAlignment(Layout.Alignment.ALIGN_NORMAL)
-                .setLineSpacing(0f, 1.05f)
-                .build()
-
-            val bgLeft = (left - 12).toFloat().coerceAtLeast(0f)
-            val bgTop = (top - 6).toFloat().coerceAtLeast(0f)
-            val bgRight = (left + maxOf(boxWidth, rect.width()) + 12).toFloat()
-            val bgBottom = (top + maxOf(staticLayout.height, rect.height()) + 6).toFloat()
-
-            canvas.drawRoundRect(bgLeft, bgTop, bgRight, bgBottom, 10f, 10f, bgPaint)
-
-            canvas.save()
-            canvas.translate(left.toFloat(), top.toFloat())
-            staticLayout.draw(canvas)
-            canvas.restore()
-        }
-    }
-}
+    private val on
