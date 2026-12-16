@@ -571,14 +571,10 @@ class TranslationOverlayView(
         getLocationOnScreen(viewLocation)
         val offsetX = viewLocation[0]
         val offsetY = viewLocation[1]
-        val maxScreenWidth = width - 28
+        val maxAllowedWidth = (width - 32).coerceAtLeast(160)
 
         for (block in blocks) {
             val rect = block.rect
-            val left = (rect.left - offsetX).coerceAtLeast(10)
-            val top = (rect.top - offsetY).coerceAtLeast(10)
-            val availableWidth = (maxScreenWidth - left).coerceAtLeast(140)
-            val boxWidth = maxOf(rect.width() + 24, 140).coerceAtMost(availableWidth)
 
             bgPaint.color = block.bgColor
             borderPaint.color = block.borderColor
@@ -589,33 +585,60 @@ class TranslationOverlayView(
             textStrokePaint.color = block.strokeColor
             textStrokePaint.textSize = block.textSize
 
+            // Измеряем реальную ширину русского текста в одну строку
+            val singleLineWidth = textFillPaint.measureText(block.text).toInt() + 10
+
+            // Для однострочных пунктов меню расширяем карточку в ширину, чтобы не было переносов
+            val desiredWidth = if (rect.height() < 80) {
+                maxOf(singleLineWidth, rect.width()).coerceAtMost(maxAllowedWidth)
+            } else {
+                maxOf(rect.width() + 40, minOf(singleLineWidth, 650)).coerceAtMost(maxAllowedWidth)
+            }
+
+            // Если карточка у правого края экрана — сдвигаем влево, чтобы слово не рвалось
+            val rawLeft = rect.left - offsetX
+            val maxLeft = (width - desiredWidth - 16).coerceAtLeast(12)
+            val left = rawLeft.coerceIn(12, maxLeft)
+
             val fillLayout = StaticLayout.Builder
-                .obtain(block.text, 0, block.text.length, textFillPaint, boxWidth)
+                .obtain(block.text, 0, block.text.length, textFillPaint, desiredWidth)
                 .setAlignment(Layout.Alignment.ALIGN_NORMAL)
-                .setLineSpacing(0f, 1.08f)
+                .setLineSpacing(0f, 1.05f)
                 .build()
 
             val strokeLayout = StaticLayout.Builder
-                .obtain(block.text, 0, block.text.length, textStrokePaint, boxWidth)
+                .obtain(block.text, 0, block.text.length, textStrokePaint, desiredWidth)
                 .setAlignment(Layout.Alignment.ALIGN_NORMAL)
-                .setLineSpacing(0f, 1.08f)
+                .setLineSpacing(0f, 1.05f)
                 .build()
 
-            val bgLeft = (left - 14).toFloat().coerceAtLeast(0f)
-            val bgTop = (top - 8).toFloat().coerceAtLeast(0f)
-            val bgRight = (left + maxOf(boxWidth, rect.width()) + 14).toFloat()
-            val bgBottom = (top + maxOf(fillLayout.height, rect.height()) + 8).toFloat()
-            val radius = 16f
+            // Центрируем текст по вертикальному центру оригинального японского блока
+            val contentHeight = fillLayout.height
+            val centerY = rect.centerY() - offsetY
+            val maxTop = (height - contentHeight - 10).coerceAtLeast(10)
+            val drawTop = (centerY - contentHeight / 2).coerceIn(10, maxTop)
 
-            canvas.drawRoundRect(bgLeft + 2f, bgTop + 5f, bgRight + 2f, bgBottom + 5f, radius, radius, shadowPaint)
+            // Подгоняем ширину карточки вплотную под реальную ширину текста
+            val actualTextWidth = (0 until fillLayout.lineCount)
+                .maxOfOrNull { fillLayout.getLineWidth(it) }
+                ?.toInt() ?: desiredWidth
+
+            val bgLeft = (minOf(left, rawLeft) - 10).toFloat().coerceAtLeast(2f)
+            val bgRight = (maxOf(left + actualTextWidth, rect.right - offsetX) + 10).toFloat()
+            val bgTop = (minOf(drawTop, rect.top - offsetY) - 4).toFloat().coerceAtLeast(2f)
+            val bgBottom = (maxOf(drawTop + contentHeight, rect.bottom - offsetY) + 4).toFloat()
+            val radius = 14f
+
+            canvas.drawRoundRect(bgLeft + 2f, bgTop + 4f, bgRight + 2f, bgBottom + 4f, radius, radius, shadowPaint)
             canvas.drawRoundRect(bgLeft, bgTop, bgRight, bgBottom, radius, radius, bgPaint)
             canvas.drawRoundRect(bgLeft, bgTop, bgRight, bgBottom, radius, radius, borderPaint)
 
             canvas.save()
-            canvas.translate(left.toFloat(), top.toFloat())
+            canvas.translate(left.toFloat(), drawTop.toFloat())
             strokeLayout.draw(canvas)
             fillLayout.draw(canvas)
             canvas.restore()
         }
     }
 }
+            
