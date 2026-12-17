@@ -39,7 +39,8 @@ data class TranslatedBlock(
     val textColor: Int,
     val strokeColor: Int,
     val borderColor: Int,
-    val textSize: Float
+    val textSize: Float,
+    val isVertical: Boolean = false
 )
 
 class TranslatorService : Service() {
@@ -237,42 +238,43 @@ class TranslatorService : Service() {
         return sig
     }
 
-    private fun hasScreenChanged(oldSig: IntArray, newSig: IntArray): Boolean {
+        private fun hasScreenChanged(oldSig: IntArray, newSig: IntArray): Boolean {
         if (oldSig.size != newSig.size) return true
         var changedPoints = 0
         for (i in newSig.indices) {
             val diff = abs(Color.red(oldSig[i]) - Color.red(newSig[i])) +
                     abs(Color.green(oldSig[i]) - Color.green(newSig[i])) +
                     abs(Color.blue(oldSig[i]) - Color.blue(newSig[i]))
-            if (diff > 40) changedPoints++
+            if (diff > 30) changedPoints++
         }
-        return changedPoints > (newSig.size * 0.14f)
+        // Срабатывает уже при изменении 6% экрана (даже если закрылось маленькое окно)
+        return changedPoints > (newSig.size * 0.06f)
     }
 
     private fun checkAndProcessFrame(): Long {
-        val bitmap = acquireBitmap() ?: return 500L
+        val bitmap = acquireBitmap() ?: return 250L
         val currentSig = getFrameSignature(bitmap)
 
         if (hasOverlay) {
             if (stableSignature == null) {
                 stableSignature = currentSig
                 bitmap.recycle()
-                return 600L
+                return 250L
             }
             if (!hasScreenChanged(stableSignature!!, currentSig)) {
                 bitmap.recycle()
-                return 600L
+                return 250L
             }
             hasOverlay = false
             stableSignature = null
             overlayView.updateBlocks(emptyList(), false)
             bitmap.recycle()
-            return 250L
+            return 80L
         }
 
         isProcessing = true
         processBitmap(bitmap)
-        return 600L
+        return 250L
     }
 
     private fun isValidJapanese(text: String): Boolean {
@@ -445,24 +447,37 @@ class TranslatorService : Service() {
                     return@addOnSuccessListener
                 }
 
-                val prepared = jpBlocks.map { block ->
+                    val prepared = jpBlocks.map { block ->
                     val box = block.boundingBox!!
                     val colors = computeBlockStyle(bitmap, box, bgMode, highContrast)
-                    val avgLineHeight = block.lines
-                        .mapNotNull { it.boundingBox?.height() }
-                        .average()
-                        .takeIf { !it.isNaN() }
-                        ?.toFloat() ?: box.height().toFloat()
-                    val textSize = (avgLineHeight * 0.85f).coerceIn(26f, 48f)
-                    Triple(block.text, box, Pair(colors, textSize))
+
+                    // Проверяем, расположен ли текст вертикально
+                    val hasHorizontalLines = block.lines.any { line ->
+                        val lb = line.boundingBox
+                        lb != null && lb.width() > lb.height() * 1.3f
+                    }
+                    val isVertical = !hasHorizontalLines && box.height() > box.width() * 1.4f && block.text.length >= 2
+
+                    val textSize = if (isVertical) {
+                        (box.width() * 0.65f).coerceIn(22f, 44f)
+                    } else {
+                        val avgLineHeight = block.lines
+                            .mapNotNull { it.boundingBox?.height() }
+                            .average()
+                            .takeIf { !it.isNaN() }
+                            ?.toFloat() ?: box.height().toFloat()
+                        (avgLineHeight * 0.85f).coerceIn(26f, 48f)
+                    }
+
+                    Triple(block.text, box, Triple(colors, textSize, isVertical))
                 }
                 bitmap.recycle()
 
                 val translatedResults = mutableListOf<TranslatedBlock>()
                 var completed = 0
 
-                for ((origText, box, stylePair) in prepared) {
-                    val (colors, textSize) = stylePair
+                for ((origText, box, styleTriple) in prepared) {
+                    val (colors, textSize, isVertical) = styleTriple
                     translateText(origText, useOnline) { ruText ->
                         translatedResults.add(
                             TranslatedBlock(
@@ -472,7 +487,8 @@ class TranslatorService : Service() {
                                 textColor = colors[1],
                                 strokeColor = colors[2],
                                 borderColor = colors[3],
-                                textSize = textSize
+                                textSize = textSize,
+                                isVertical = isVertical
                             )
                         )
                         completed++
@@ -584,6 +600,50 @@ class TranslationOverlayView(
 
             textStrokePaint.color = block.strokeColor
             textStrokePaint.textSize = block.textSize
+
+            if (block.isVertical) {
+                val singleLineWidth = textFillPaint.measureText(block.text).toInt() + 10
+                val maxVertLen = (height - 32).coerceAtLeast(160)
+                val desiredLen = maxOf(singleLineWidth, rect.height()).coerceAtMost(maxVertLen)
+
+                val fillLayout = StaticLayout.Builder
+                    .obtain(block.text, 0, block.text.length, textFillPaint, desiredLen)
+                    .setAlignment(Layout.Alignment.ALIGN_CENTER)
+                    .setLineSpacing(0f, 1.05f)
+                    .build()
+
+                val strokeLayout = StaticLayout.Builder
+                    .obtain(block.text, 0, block.text.length, textStrokePaint, desiredLen)
+                    .setAlignment(Layout.Alignment.ALIGN_CENTER)
+                    .setLineSpacing(0f, 1.05f)
+                    .build()
+
+                val actualW = (0 until fillLayout.lineCount)
+                    .maxOfOrNull { fillLayout.getLineWidth(it) }
+                    ?.toInt() ?: desiredLen
+                val boxW = maxOf(actualW, rect.height()) + 20f
+                val boxH = maxOf(fillLayout.height, rect.width()) + 12f
+                val cx = (rect.centerX() - offsetX).toFloat()
+                val cy = (rect.centerY() - offsetY).toFloat()
+                    .coerceIn(boxW / 2f + 8f, (height - boxW / 2f - 8f).coerceAtLeast(boxW / 2f + 8f))
+                val radius = 14f
+
+                canvas.save()
+                canvas.translate(cx, cy)
+                canvas.rotate(90f)
+
+                val halfW = boxW / 2f
+                val halfH = boxH / 2f
+                canvas.drawRoundRect(-halfW + 4f, -halfH - 2f, halfW + 4f, halfH - 2f, radius, radius, shadowPaint)
+                canvas.drawRoundRect(-halfW, -halfH, halfW, halfH, radius, radius, bgPaint)
+                canvas.drawRoundRect(-halfW, -halfH, halfW, halfH, radius, radius, borderPaint)
+
+                canvas.translate(-desiredLen / 2f, -fillLayout.height / 2f)
+                strokeLayout.draw(canvas)
+                fillLayout.draw(canvas)
+                canvas.restore()
+                continue
+            }       
 
             // Измеряем реальную ширину русского текста в одну строку
             val singleLineWidth = textFillPaint.measureText(block.text).toInt() + 10
